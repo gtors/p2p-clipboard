@@ -1,8 +1,18 @@
+use crate::clipboard::{
+    announce_from_content, content_hash, deserialize_announce, serialize_announce, Announce,
+    ClipboardContent, ContentHash, ImagePayload, IMAGE_PROTOCOL,
+};
+use async_trait::async_trait;
 use ed25519_dalek::{pkcs8::DecodePrivateKey, SigningKey};
 use futures::prelude::*;
+use futures::{AsyncReadExt, AsyncWriteExt};
 use hex_literal::hex;
 use libp2p::gossipsub::{Behaviour, PublishError};
 use libp2p::kad::QueryResult;
+use libp2p::request_response::{
+    Behaviour as RequestResponseBehaviour, Codec as RequestResponseCodec,
+    Event as RequestResponseEvent, Message as RequestResponseMessage, ProtocolSupport,
+};
 use libp2p::swarm::ConnectionError;
 use libp2p::{
     gossipsub::{self, IdentTopic, MessageAuthenticity, MessageId, ValidationMode},
@@ -10,7 +20,7 @@ use libp2p::{
     identity::{Keypair, PublicKey},
     kad::{self, store::MemoryStore},
     multiaddr::Protocol,
-    swarm::{self, NetworkBehaviour, SwarmEvent},
+    swarm::{self, NetworkBehaviour, StreamProtocol, SwarmEvent},
     tcp, yamux, Multiaddr, PeerId, Swarm,
 };
 use libp2p_mdns as mdns;
@@ -19,6 +29,8 @@ use log::{debug, error, info, warn};
 use machine_uid;
 use std::collections::{hash_map::DefaultHasher, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
+use std::io;
+use std::sync::{Arc, Mutex};
 use std::{
     error::Error,
     net::{Ipv4Addr, SocketAddrV4},
@@ -33,6 +45,7 @@ struct P2pClipboardBehaviour {
     kademlia: kad::Behaviour<MemoryStore>,
     identify: identify::Behaviour,
     mdns: mdns::tokio::Behaviour,
+    request_response: RequestResponseBehaviour<ImageCodec>,
 }
 
 #[derive(Clone, Eq, Hash, PartialEq, Debug)]
@@ -50,9 +63,85 @@ struct ConnectionRetryTask {
 #[derive(Default, Clone)]
 struct CompressionTransform;
 
+#[derive(Debug, Clone, Default)]
+struct ImageCodec;
+
 // Not used directly, we will derive new keys using machine ID from this key.
 // We have to do this to have a stable Peer ID when no key is specified by the user.
 const ID_SEED: [u8; 118] = hex!("2d2d2d2d2d424547494e2050524956415445204b45592d2d2d2d2d0a4d43344341514177425159444b3256774243494549444c3968565958485271304f48386f774a72363169416a45385a52614263363254373761723564397339670a2d2d2d2d2d454e442050524956415445204b45592d2d2d2d2d");
+
+type ImageStore = Arc<Mutex<HashMap<ContentHash, Vec<u8>>>>;
+
+#[async_trait]
+impl RequestResponseCodec for ImageCodec {
+    type Protocol = StreamProtocol;
+    type Request = Vec<u8>;
+    type Response = Vec<u8>;
+
+    async fn read_request<T>(
+        &mut self,
+        _: &Self::Protocol,
+        io: &mut T,
+    ) -> io::Result<Self::Request>
+    where
+        T: futures::AsyncRead + Unpin + Send,
+    {
+        let mut len_bytes = [0u8; 4];
+        io.read_exact(&mut len_bytes).await?;
+        let len = u32::from_le_bytes(len_bytes) as usize;
+        let mut buf = vec![0u8; len];
+        io.read_exact(&mut buf).await?;
+        Ok(buf)
+    }
+
+    async fn read_response<T>(
+        &mut self,
+        _: &Self::Protocol,
+        io: &mut T,
+    ) -> io::Result<Self::Response>
+    where
+        T: futures::AsyncRead + Unpin + Send,
+    {
+        let mut len_bytes = [0u8; 4];
+        io.read_exact(&mut len_bytes).await?;
+        let len = u32::from_le_bytes(len_bytes) as usize;
+        let mut buf = vec![0u8; len];
+        io.read_exact(&mut buf).await?;
+        Ok(buf)
+    }
+
+    async fn write_request<T>(
+        &mut self,
+        _: &Self::Protocol,
+        io: &mut T,
+        req: Self::Request,
+    ) -> io::Result<()>
+    where
+        T: futures::AsyncWrite + Unpin + Send,
+    {
+        let len = (req.len() as u32).to_le_bytes();
+        io.write_all(&len).await?;
+        io.write_all(&req).await?;
+        io.close().await?;
+        Ok(())
+    }
+
+    async fn write_response<T>(
+        &mut self,
+        _: &Self::Protocol,
+        io: &mut T,
+        res: Self::Response,
+    ) -> io::Result<()>
+    where
+        T: futures::AsyncWrite + Unpin + Send,
+    {
+        let len = (res.len() as u32).to_le_bytes();
+        io.write_all(&len).await?;
+        io.write_all(&res).await?;
+        io.close().await?;
+        Ok(())
+    }
+}
 
 impl gossipsub::DataTransform for CompressionTransform {
     fn inbound_transform(
@@ -108,8 +197,8 @@ async fn retry_waiting_thread(
 }
 
 pub async fn start_network(
-    rx: mpsc::Receiver<String>,
-    tx: mpsc::Sender<String>,
+    rx: mpsc::Receiver<ClipboardContent>,
+    tx: mpsc::Sender<ClipboardContent>,
     connect_arg: Option<Vec<String>>,
     key_arg: Option<String>,
     listen_arg: Option<String>,
@@ -142,7 +231,6 @@ pub async fn start_network(
     // get optional boot address and peerId
     let (boot_addr, boot_peer_id) = match connect_arg {
         Some(arg) => {
-            // Clap should already guarantee length == 2, just for sanity
             if arg.len() == 2 {
                 let peer_id = arg[1].clone().parse::<PeerId>();
                 let addr_input = arg[0].clone();
@@ -165,6 +253,8 @@ pub async fn start_network(
         None => (None, None),
     };
 
+    let image_store: ImageStore = Arc::new(Mutex::new(HashMap::new()));
+
     // Create a Swarm to manage peers and events.
     let mut swarm: Swarm<P2pClipboardBehaviour> = {
         let mut chat_behaviour = P2pClipboardBehaviour {
@@ -172,6 +262,7 @@ pub async fn start_network(
             kademlia: create_kademlia_behavior(peer_id),
             identify: create_identify_behavior(id_keys.public()),
             mdns: create_mdns_behavior(peer_id, psk.clone(), disable_mdns),
+            request_response: create_request_response_behavior(),
         };
 
         // subscribes to our topic
@@ -205,7 +296,6 @@ pub async fn start_network(
                 Err(())
             }
         }
-        // Listen on all interfaces and whatever port the OS assigns
         None => Ok("/ip4/0.0.0.0/tcp/0".to_string()),
     }
     .unwrap_or_else(|_| {
@@ -218,9 +308,7 @@ pub async fn start_network(
         std::process::exit(1);
     });
 
-    // FIXME: Can we swap the boot_node to some fallback node if it is temporarily unavailable?
     let boot_node = {
-        // Reach out to another node if specified
         if let Some(boot_addr) = boot_addr {
             debug!("Will dial {}", &boot_addr);
             swarm
@@ -254,6 +342,7 @@ pub async fn start_network(
         boot_node,
         retry_queue_tx,
         retry_callback_queue_rx,
+        image_store,
     ));
     swarm_handle.await?;
     let _ = shutdown_channel_tx.send(());
@@ -263,19 +352,20 @@ pub async fn start_network(
 async fn run(
     mut swarm: Swarm<P2pClipboardBehaviour>,
     gossipsub_topic: IdentTopic,
-    mut rx: mpsc::Receiver<String>,
-    tx: mpsc::Sender<String>,
+    mut rx: mpsc::Receiver<ClipboardContent>,
+    tx: mpsc::Sender<ClipboardContent>,
     boot_node: Option<PeerEndpointCache>,
     retry_queue_tx: UnboundedSender<ConnectionRetryTask>,
     mut retry_callback_queue_rx: UnboundedReceiver<PeerEndpointCache>,
+    image_store: ImageStore,
 ) {
-    // We have to cache all endpoints so that we can reconnect to the p2p networks when our IP has changed.
     let mut endpoint_cache: VecDeque<PeerEndpointCache> = VecDeque::new();
     let mut unique_endpoints: HashSet<PeerEndpointCache> = HashSet::new();
     let mut current_listen_addresses: HashSet<Multiaddr> = HashSet::new();
-    // We also need to cache the announced identity for each node, because they will be different from what we actually connects.
     let mut announced_identities: HashMap<PeerId, Vec<Multiaddr>> = HashMap::new();
     let mut failing_connections: HashMap<PeerEndpointCache, ConnectionRetryTask> = HashMap::new();
+    // Track which peer we asked which image hash from, so the response can be matched.
+    let mut pending_image_requests: HashSet<(PeerId, ContentHash)> = HashSet::new();
 
     let mut t = SystemTime::now();
     let mut sleep;
@@ -283,9 +373,19 @@ async fn run(
         let to_publish = {
             sleep = Box::pin(tokio::time::sleep(Duration::from_secs(30)).fuse());
             tokio::select! {
-                Some(message) = rx.recv() => {
-                    debug!("Received local clipboard: {}", message.clone());
-                    Some((gossipsub_topic.clone(), message.clone()))
+                Some(content) = rx.recv() => {
+                    if let ClipboardContent::Image(img) = &content {
+                        let hash = content_hash(&content);
+                        if let Ok(mut store) = image_store.lock() {
+                            store.insert(hash, img.png.clone());
+                        } else {
+                            warn!("Image store mutex poisoned; skipping cache insert");
+                        }
+                    }
+                    let announce = announce_from_content(&content);
+                    let bytes = serialize_announce(&announce);
+                    debug!("Publishing local clipboard announce ({} bytes)", bytes.len());
+                    Some((gossipsub_topic.clone(), bytes))
                 },
                 event = swarm.select_next_some() => match event {
                     SwarmEvent::Behaviour(P2pClipboardBehaviourEvent::Gossipsub(ref gossip_event)) => {
@@ -295,11 +395,99 @@ async fn run(
                             message,
                         } = gossip_event
                         {
-                            debug!("Got message: {} with id: {} from peer: {:?}",
-                            String::from_utf8_lossy(&message.data),
-                            id,
-                            peer_id);
-                            tx.send(String::from_utf8_lossy(&message.data).parse().unwrap()).await.expect("Panic when sending to channel");
+                            debug!(
+                                "Got gossipsub message {} with id {} from peer {}",
+                                String::from_utf8_lossy(&message.data),
+                                id,
+                                peer_id
+                            );
+                            match deserialize_announce(&message.data) {
+                                Ok(Announce::Text { text, .. }) => {
+                                    if let Err(err) = tx.send(ClipboardContent::Text(text)).await {
+                                        warn!("Failed to forward received text to clipboard: {err}");
+                                    }
+                                }
+                                Ok(Announce::Image { hash, width, height, png_size }) => {
+                                    debug!(
+                                        "Image announce from {}: {}x{}, {} PNG bytes",
+                                        peer_id, width, height, png_size
+                                    );
+                                    if pending_image_requests.insert((*peer_id, hash)) {
+                                        swarm
+                                            .behaviour_mut()
+                                            .request_response
+                                            .send_request(peer_id, hash.to_vec());
+                                    }
+                                }
+                                Err(err) => {
+                                    warn!("Failed to deserialize clipboard announce: {err}");
+                                }
+                            }
+                        }
+                        None
+                    }
+                    SwarmEvent::Behaviour(P2pClipboardBehaviourEvent::RequestResponse(event)) => {
+                        match event {
+                            RequestResponseEvent::Message { peer, message, .. } => match message {
+                                RequestResponseMessage::Request { request, channel, .. } => {
+                                    if request.len() != 32 {
+                                        warn!(
+                                            "Image request from {peer} has invalid length {} (expected 32); not responding",
+                                            request.len()
+                                        );
+                                    } else {
+                                        let mut hash = [0u8; 32];
+                                        hash.copy_from_slice(&request);
+                                        let response_bytes = match image_store.lock() {
+                                            Ok(store) => store.get(&hash).cloned(),
+                                            Err(err) => {
+                                                warn!("Image store mutex poisoned: {err}");
+                                                None
+                                            }
+                                        };
+                                        match response_bytes {
+                                            Some(png) => {
+                                                if let Err(returned) = swarm
+                                                    .behaviour_mut()
+                                                    .request_response
+                                                    .send_response(channel, png)
+                                                {
+                                                    warn!("Failed to send image response to {peer}; response dropped ({} bytes)", returned.len());
+                                                }
+                                            }
+                                            None => {
+                                                warn!("Image request from {peer} for unknown hash; not responding");
+                                            }
+                                        }
+                                    }
+                                }
+                                RequestResponseMessage::Response { response, .. } => {
+                                    match png_dimensions(&response) {
+                                        Ok((width, height)) => {
+                                            pending_image_requests.retain(|(p, _)| p != &peer);
+                                            let payload = ImagePayload {
+                                                width,
+                                                height,
+                                                png: response,
+                                            };
+                                            if let Err(err) = tx.send(ClipboardContent::Image(payload)).await {
+                                                warn!("Failed to forward received image to clipboard: {err}");
+                                            }
+                                        }
+                                        Err(err) => {
+                                            warn!("Failed to read PNG header from response of {peer}: {err}; dropping image");
+                                        }
+                                    }
+                                }
+                            },
+                            RequestResponseEvent::OutboundFailure { peer, error, .. } => {
+                                warn!("Image request to {peer} failed: {error:?}");
+                                pending_image_requests.retain(|(p, _)| p != &peer);
+                            }
+                            RequestResponseEvent::InboundFailure { peer, error, .. } => {
+                                warn!("Image response to {peer} failed: {error:?}");
+                            }
+                            RequestResponseEvent::ResponseSent { .. } => {}
                         }
                         None
                     }
@@ -309,16 +497,11 @@ async fn run(
                                 connection_id: _,
                                 peer_id,
                                 info:
-                                identify::Info {
-                                    listen_addrs,
-                                    ..
-                                },
+                                    identify::Info {
+                                        listen_addrs,
+                                        ..
+                                    },
                             } => {
-                                // We will receive identify info for 3 reasons:
-                                // 1. A new peer want to give us its info for negotiation
-                                // 2. An existing peer periodically ping us with these info to show existence
-                                // 3. An existing peer has its network config changed and want to tell us its new address
-                                // FIXME: In some cases the peers could behind some kind of NAT so they can have their addresses changed without announcing the change.
                                 let old_addrs = announced_identities.insert(
                                     *peer_id,
                                     listen_addrs.clone()
@@ -326,7 +509,6 @@ async fn run(
                                 if let Some(old_vec) = old_addrs {
                                     let new: HashSet<Multiaddr> = listen_addrs.iter().cloned().collect();
                                     let old: HashSet<Multiaddr> = old_vec.iter().cloned().collect();
-                                    // Announced in old but not in new announcement, remove it from routing table
                                     let changes = old.difference(&new);
                                     for addr in changes {
                                         debug!("Removing expired addr {addr} trough identify");
@@ -422,8 +604,6 @@ async fn run(
                         swarm.behaviour_mut().identify.push(peers_to_push.clone());
                         if non_local_addr_count > 0 {
                             if let Some(real_boot_node) = boot_node.as_ref() {
-                                // Because when main address is teared down, the network usually needs some time to recover
-                                // We send it to the retry queue directly
                                 let retry_task = match failing_connections.get(&real_boot_node) {
                                     Some(task) => task.clone(),
                                     None => ConnectionRetryTask {
@@ -442,7 +622,6 @@ async fn run(
                         ref endpoint,
                         ..
                     } => {
-                        // We only care about IP and protocol port, ignoring the p2p suffix
                         let real_address = get_non_p2p_multiaddr(endpoint.get_remote_address().clone());
                         let cache = PeerEndpointCache {
                             peer_id: peer_id.clone(),
@@ -450,7 +629,6 @@ async fn run(
                         };
                         debug!("Adding endpoint {real_address} to cache");
                         if !unique_endpoints.insert(cache.clone()) {
-                            // The item is already present in the set (duplicate)
                             debug!("endpoint {real_address} already in cache, reordering");
                             endpoint_cache.retain(|existing_item| existing_item != &cache);
                         } else {
@@ -463,10 +641,6 @@ async fn run(
                     SwarmEvent::ConnectionClosed { ref peer_id, ref cause,ref endpoint, ref num_established, .. } => {
                         if *num_established == 0 {
                             warn!("Peer {} has disconnected", peer_id);
-                            // When the last connection has closed, we should drop that peer from our cache.
-                            // Ideally, all entries related with the peer should have already been removed.
-                            // However, some edge cases that does not correctly trigger the event handlers do occur in rare cases.
-                            // Remove these entries explicitly if that happens.
                             unique_endpoints.retain(|x| x.peer_id != *peer_id);
                             endpoint_cache.retain(|x| x.peer_id != *peer_id);
                         }
@@ -475,8 +649,6 @@ async fn run(
                             endpoint_cache.retain(|x| x.address != *endpoint.get_remote_address());
                             match connection_error {
                                 ConnectionError::IO(_io_error) => {
-                                    // Handle IO error
-                                    // An IO error usually means a network problem occurred on local side, and we will try to re-connect.
                                     let addr = endpoint.get_remote_address();
                                     if endpoint.is_dialer() {
                                         let failed_connection = PeerEndpointCache {
@@ -505,16 +677,8 @@ async fn run(
                         connection_id,
                     } => {
                         debug!("OutgoingConnectionError to {peer_id:?} on {connection_id:?} - {error:?}");
-                        // We need to decide if this was a critical error and the peer should be removed from the routing table.
-                        // For a peer that has successfully connected but then disconnected, the SwarmEvent::ConnectionClosed handler handles that.
-                        // If the error goes here, it usually means we cannot connect to that peer with given address in the first place.
                         let should_clean_peer = match error {
                             swarm::DialError::Transport(errors) => {
-                                // Most of the transport error comes from local end and the remote peer should not be removed.
-                                // Even if it is really the remote end, it is hard to tell because if we have multiple
-                                // IP addresses and not all of them is able to connect to the remote endpoint, we may still
-                                // have other IP address that is able to connect to that peer.
-                                // To mitigate that, only remove that specific endpoint instead of everything about that peer.
                                 debug!("Dial errors len : {:?}", errors.len());
                                 let mut non_recoverable = false;
                                 for (addr, err) in errors {
@@ -522,9 +686,6 @@ async fn run(
                                     match err {
                                         libp2p::TransportError::MultiaddrNotSupported(addr) => {
                                             error!("Multiaddr not supported : {addr:?}");
-                                            // If we can't dial a peer on a given address, we should remove it from the routing table
-                                            // Currently we should not have such problem in production as all nodes using selected Multiaddr
-                                            // This could occur during development, added for sanity.
                                             non_recoverable = true
                                         }
                                         libp2p::TransportError::Other(err) => {
@@ -537,11 +698,6 @@ async fn run(
                                                         address: addr.clone(),
                                                         peer_id: peer.clone(),
                                                     };
-                                                    // This is not the best way to match an Error, but the Error we get here is very complicated, like:
-                                                    // `Other(Custom { kind: Other, error: Timeout })`
-                                                    // `Other(Left(Left(Os { code: 51, kind: NetworkUnreachable, message: "Network is unreachable" })`
-                                                    // `Other(Left(Left(Os { code: 61, kind: ConnectionRefused, message: "Connection refused" })`
-                                                    // Makes appropriate matching very hard if we want to match a specific type of error.
                                                     if should_hold_and_retry.iter().any(|err| error_msg.contains(err)) {
                                                         let retry_task = match failing_connections.get(&failed_connection) {
                                                             Some(task) => task.clone(),
@@ -553,7 +709,6 @@ async fn run(
                                                         failing_connections.insert(failed_connection, retry_task.clone());
                                                         let _ = retry_queue_tx.send(retry_task);
                                                     } else {
-                                                        // If we are not retrying, we should do some cleanup at this endpoint.
                                                         unique_endpoints.retain(|endpoint| endpoint.address != *addr);
                                                         endpoint_cache.retain(|endpoint| endpoint.address != *addr);
                                                         failing_connections.remove(&failed_connection);
@@ -567,7 +722,6 @@ async fn run(
                                 non_recoverable
                             }
                             swarm::DialError::NoAddresses => {
-                                // We cannot dial peers without addresses
                                 error!("OutgoingConnectionError: No address provided");
                                 true
                             }
@@ -614,7 +768,6 @@ async fn run(
                     SwarmEvent::Behaviour(P2pClipboardBehaviourEvent::Mdns(mdns::Event::Expired(list))) => {
                         for (peer_id, addr) in list {
                             debug!("mDNS expired a peer: {peer_id}");
-                            // For most time this address should already be removed.
                             swarm.behaviour_mut().kademlia.remove_address(&peer_id, &addr);
                         }
                         None
@@ -623,24 +776,18 @@ async fn run(
                 },
                 Some(failing_connection) = retry_callback_queue_rx.recv() => {
                     if let Some(retry_task) = failing_connections.get_mut(&failing_connection) {
-                        // Perform some check to ensure doing a connection retry is reasonable
                         let is_network_ok = {
                             let non_local_listener_count = current_listen_addresses
                                 .iter()
                                 .filter(|&addr| !is_multiaddr_local(addr))
                                 .count();
                             if swarm.connected_peers().count() > 0 {
-                                // If we already have other peers connected, we have at least one working network interface
                                 true
                             } else if non_local_listener_count > 0 {
-                                // If we have a non-local listening address, let's hope that address will work.
                                 let link_local_listener_count = current_listen_addresses
                                 .iter()
                                 .filter(|&addr| is_multiaddr_link_local(addr))
                                 .count();
-                                // Special cases for link-local addresses.
-                                // Some OS services will use tun interfaces with link-local addresses which may confuses us.
-                                // Users could also have interfaces not configured.
                                 if is_multiaddr_link_local(&retry_task.target.address) {
                                     if link_local_listener_count == 0 {
                                         debug!("Connecting to link-local address {}, but we don't have any link-local addresses.", retry_task.target.address);
@@ -685,20 +832,15 @@ async fn run(
                         .map(|(peer, _)| peer.clone())
                         .collect();
                     for peer in stale_peers {
-                        // This is a strange upstream bug. Sometimes a peer may appear connected but without any topic subscriptions.
-                        // If this happens we want to drop the connection and wait for the remote peer to reconnect later.
                         let _ = &swarm.disconnect_peer_id(peer);
                     }
                     if let Some(boot) = boot_node.as_ref() {
-                        // We started with a boot node, so we want to make sure that we do have at least one peer.
-                        // Although the boot node may be offline, we want to connect to it if we don't have any other peers, in case it is started later.
                         let all_peers = swarm.connected_peers();
                         let should_redial_boot_node = all_peers.count() < 1;
                         if should_redial_boot_node {
                             let _ = swarm.dial(boot.address.clone());
                         }
                     }
-                    // Look up ourselves to improve awareness in the network.
                     let self_id = *swarm.local_peer_id();
                     swarm.behaviour_mut().kademlia.get_closest_peers(self_id);
                     None
@@ -710,19 +852,14 @@ async fn run(
             .unwrap_or_else(|_| Duration::from_secs(0));
         t = SystemTime::now();
         if d > Duration::from_secs(60) {
-            // We should already update the timer after each loop completes, and we have a 30-second timeout for periodic tasks.
-            // If the duration of this loop execution is too long (2 * timeout), our execution may be suspended midway.
-            // A common reason for such suspension is the host OS entering a power-saving energy state.
-            // We need to break out of the loop and restart swarm since most of our underlying connections will break.
-            // The easiest way to recover is to restart.
             warn!("Handler completed longer than expected, restarting swarm");
             return;
         }
-        if let Some((topic, line)) = to_publish {
+        if let Some((topic, bytes)) = to_publish {
             if let Err(err) = swarm
                 .behaviour_mut()
                 .gossipsub
-                .publish(topic.clone(), line.as_bytes())
+                .publish(topic.clone(), bytes)
             {
                 match err {
                     PublishError::Duplicate => {}
@@ -735,9 +872,14 @@ async fn run(
     }
 }
 
+fn png_dimensions(png_bytes: &[u8]) -> io::Result<(u32, u32)> {
+    let decoder = png::Decoder::new(png_bytes);
+    let reader = decoder.read_info()?;
+    let info = reader.info();
+    Ok((info.width, info.height))
+}
+
 fn create_gossipsub_behavior(id_keys: Keypair) -> Behaviour<CompressionTransform> {
-    // Hash the message and use it as ID
-    // Duplicated message will be ignored and not sent because they will have same hash
     let message_id_fn = |message: &gossipsub::Message| {
         let mut s = DefaultHasher::new();
         message.data.hash(&mut s);
@@ -771,6 +913,13 @@ fn create_identify_behavior(local_public_key: PublicKey) -> identify::Behaviour 
         "/p2pclipboard/1.0.0".into(),
         local_public_key,
     ))
+}
+
+fn create_request_response_behavior() -> RequestResponseBehaviour<ImageCodec> {
+    let protocol = StreamProtocol::new(IMAGE_PROTOCOL);
+    let cfg = libp2p::request_response::Config::default()
+        .with_request_timeout(Duration::from_secs(60));
+    RequestResponseBehaviour::with_codec(ImageCodec, [(protocol, ProtocolSupport::Full)], cfg)
 }
 
 fn create_mdns_behavior(

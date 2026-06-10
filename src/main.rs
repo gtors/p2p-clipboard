@@ -1,25 +1,40 @@
+mod clipboard;
 mod network;
 
-use arboard::Clipboard;
+use crate::clipboard::{
+    apply_to_clipboard, content_hash, try_read_clipboard, ClipboardContent, ContentHash,
+};
 use clap::Parser;
 use clipboard_master::{CallbackResult, ClipboardHandler, Master};
 use env_logger::Env;
 use log::{debug, error};
 use std::io;
 use tokio::sync::{mpsc, oneshot};
+
 struct Handler {
-    sender: mpsc::Sender<String>,
+    sender: mpsc::Sender<ClipboardContent>,
+    last_hash: Option<ContentHash>,
 }
 
 impl ClipboardHandler for Handler {
     fn on_clipboard_change(&mut self) -> CallbackResult {
-        debug!("Clipboard change happened!");
-        get_clipboard_content(self.sender.clone());
+        let Some(content) = try_read_clipboard() else {
+            return CallbackResult::Next;
+        };
+        let hash = content_hash(&content);
+        if self.last_hash.as_ref() == Some(&hash) {
+            debug!("Clipboard content unchanged, skipping publish");
+            return CallbackResult::Next;
+        }
+        self.last_hash = Some(hash);
+        if let Err(err) = self.sender.try_send(content) {
+            error!("Failed to forward clipboard change to network: {err}");
+        }
         CallbackResult::Next
     }
 
     fn on_clipboard_error(&mut self, error: io::Error) -> CallbackResult {
-        error!("Error: {}", error);
+        error!("Clipboard monitor error: {}", error);
         CallbackResult::Next
     }
 
@@ -48,47 +63,31 @@ struct Args {
     no_mdns: bool,
 }
 
-fn get_clipboard_content(sender: mpsc::Sender<String>) {
-    let mut ctx = match Clipboard::new() {
-        Ok(context) => context,
-        Err(err) => {
-            error!("Error creating ClipboardContext: {}", err);
-            return;
-        }
+fn create_clipboard_monitor(sender: mpsc::Sender<ClipboardContent>) -> Master<Handler> {
+    let handler = Handler {
+        sender,
+        last_hash: None,
     };
-
-    // TODO: handle non-text contents
-    match ctx.get_text() {
-        Ok(contents) => {
-            sender.try_send(contents).unwrap();
-        }
-        Err(err) => error!("Error getting clipboard contents: {}", err),
-    }
-}
-
-fn set_clipboard_content(content: &str) {
-    let mut ctx = match Clipboard::new() {
-        Ok(context) => context,
-        Err(err) => {
-            error!("Error creating ClipboardContext: {}", err);
-            return;
-        }
-    };
-    let _ = ctx.set_text(content);
-}
-
-fn create_clipboard_monitor(sender: mpsc::Sender<String>) -> Master<Handler> {
-    let handler = Handler { sender };
     let master = Master::new(handler);
     return master.unwrap();
 }
 
-async fn channel_proxy(mut rx: mpsc::Receiver<String>, mut shutdown: oneshot::Receiver<()>) {
+async fn channel_proxy(
+    mut rx: mpsc::Receiver<ClipboardContent>,
+    mut shutdown: oneshot::Receiver<()>,
+) {
     loop {
         tokio::select! {
-             Some(message) = rx.recv() => {
-                set_clipboard_content(message.as_ref());
-                debug!("Proxy received: {}", message);
+             Some(content) = rx.recv() => {
+                apply_to_clipboard(&content);
+                match &content {
+                    ClipboardContent::Text(text) => {
+                        debug!("Proxy received text ({} bytes)", text.len());
+                    }
+                    ClipboardContent::Image(img) => {
+                        debug!("Proxy received image ({}x{}, {} PNG bytes)", img.width, img.height, img.png.len());
+                    }
+                }
             },
             _ = &mut shutdown => {
                 debug!("Proxy shutdown received");
@@ -111,16 +110,11 @@ async fn main() {
         no_mdns,
     } = Args::parse();
     loop {
-        // clipboard tx channel
-        let (from_clipboard_tx, from_clipboard_rx) = mpsc::channel::<String>(32);
-        // clipboard rx channel
-        let (to_clipboard_tx, to_clipboard_rx) = mpsc::channel::<String>(32);
+        let (from_clipboard_tx, from_clipboard_rx) = mpsc::channel::<ClipboardContent>(32);
+        let (to_clipboard_tx, to_clipboard_rx) = mpsc::channel::<ClipboardContent>(32);
         let (shutdown_proxy_tx, shutdown_proxy_rx) = oneshot::channel::<()>();
-        // We cannot move handlers on Windows because *mut c_void cannot be moved. Create a channel to capture the shutdown channel.
         let (shutdown_channel_tx, shutdown_channel_rx) = oneshot::channel();
         let _ = tokio::spawn(channel_proxy(to_clipboard_rx, shutdown_proxy_rx));
-        // Clipboard functionality is fully synchronous, so it is impossible to have it integrated in tokio runtime as it is.
-        // We have to start a dedicated thread instead of run it in tokio runtime.
         std::thread::spawn(move || {
             let mut monitor = create_clipboard_monitor(from_clipboard_tx);
             let shutdown = monitor.shutdown_channel();

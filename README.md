@@ -7,6 +7,7 @@ Currently, it supports Windows, macOS, and partially Linux platforms. See the [L
 ## Features
 
 - Peer-to-Peer clipboard syncing: Sync clipboard contents across machines seamlessly.
+- Supports text and images: Text and bitmap images (e.g. screenshots) are synchronized between peers.
 - Cross-platform compatibility: Works on Windows, macOS, and partially on Linux.
 - Decentralized and [flexible architecture](#network-flexibility): No need for a centralized server, and works for most network topologies.
 - Easy setup and usage: Zero config for basic usage.
@@ -55,7 +56,7 @@ Options:
 
 1. Run p2p-clipboard on each machine you want to sync clipboard contents.
 2. Ensure that machines are connected to the same network.
-3. Copy text to the clipboard on one machine, and it should be synchronized with other machines automatically.
+3. Copy text or an image to the clipboard on one machine, and it should be synchronized with other machines automatically.
 
 ### Long Version:
 
@@ -104,8 +105,8 @@ This will be useful when some peers in your network are behind some kind of NAT,
 
 Currently has following limitation:
 
-- Only supports pure text contents.
-- The max payload size over network is hardcoded to 64KB after compression at the moment, which is ~150KB raw data. This should be sufficient for most use cases, but it may be increased in the future.
+- The image protocol streams PNG-encoded bitmaps. Image data is fetched on demand from a peer over a libp2p request/response substream, so a fully offline image cannot be re-fetched later. Each peer that wants to re-broadcast an image keeps the original PNG in memory.
+- For text, the max payload size over network is hardcoded to 64KB after compression at the moment, which is ~150KB raw data. This should be sufficient for most use cases, but it may be increased in the future.
 - The default zero-configuration setup is suitable only when everyone in your local network is trusted by you. While all data is encrypted with TLS, the default setting allows anyone running p2pclipboard in your local network to read your clipboard, potentially exposing sensitive information. **Use a PSK if not everyone in your LAN is trusted.**
 - **For Linux users:** Not all Wayland compositors are supported, so if your desktop environmen uses an unsupported compositor, you will need to use X11 instead. The Wayland standard protocol does not allow windowless applications like p2p-clipboard to access the user clipboard. As of v0.2.0, p2p-clipboard relies on the [ext_data_control_v1](https://wayland.app/protocols/wayland-protocols/336) wayland extension to interact with the wayland clipboard. The support status of the extension is listed [here](https://wayland.app/protocols/wayland-protocols/336#compositor-support)
 
